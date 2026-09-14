@@ -45,3 +45,8 @@ def run_html_converter():
 
 # Convert HTML to header before build
 run_html_converter()
+
+# Build artifacts are archived by post-build-script.py. It has to be a post:
+# script - the .bin node is not created until the platform's main.py runs
+# env.ElfToBin(), so an AddPostAction registered from here attaches to a bare
+# File node with no builder and silently never fires.

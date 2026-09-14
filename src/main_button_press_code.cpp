@@ -12,19 +12,26 @@ bool checkForDualButtonPresses()
   static bool action3000msReached = false;
   static bool action8000msReached = false;
   static bool anyActionTriggered = false;
+  static bool bothWereDownThisCycle = false;
   static uint32_t lastActionTime = 0;
-  
+
   bool triggered = false;
-  
-  // Prevent any action within 10 seconds of the last action
-  if (millis() - lastActionTime < 10000)
+
+  // Prevent any action within 10 seconds of the last action.
+  // lastActionTime==0 means no action has happened yet, so this must not fire
+  // during the first 10 seconds after boot - that used to make the deep sleep
+  // gesture unavailable exactly when a boot loop needed it.
+  if (lastActionTime != 0 && millis() - lastActionTime < 10000)
   {
     return false;
   }
-  
+
   // Check if both buttons are currently pressed
   bool bothPressed = p_primaryButton->isPressed() && p_secondButton->isPressed();
-  
+
+  if (bothPressed)
+    bothWereDownThisCycle = true;
+
   if (!bothPressed)
   {
     // Buttons released - check which action to trigger based on how long they were held
@@ -36,7 +43,7 @@ bool checkForDualButtonPresses()
       if (action8000msReached)
       {
         // 8 second hold completed - reboot
-        // esp_restart();
+        esp_restart();
         triggered = true;
       }
       else if (action3000msReached)
@@ -62,6 +69,13 @@ bool checkForDualButtonPresses()
       }
     }
     
+    // A gesture that had both buttons down must consume this release even when
+    // no tier fired, otherwise the same release event falls through to the
+    // single-button handlers in checkGoProButtons() and a failed dual press
+    // silently becomes a map legend (side button) or a zoom cycle (top button).
+    if (bothWereDownThisCycle)
+      triggered = true;
+
     // Only reset flags if both buttons are completely released
     if (p_primaryButton->isReleased() && p_secondButton->isReleased())
     {
@@ -69,8 +83,9 @@ bool checkForDualButtonPresses()
       action3000msReached = false;
       action8000msReached = false;
       anyActionTriggered = false;
+      bothWereDownThisCycle = false;
     }
-    
+
     return triggered;
   }
   
@@ -92,7 +107,14 @@ bool checkForDualButtonPresses()
     action1000msReached = true;
   }
 
-  return false; // No action triggered while buttons are still pressed
+  // No tier action yet, but consume the event anyway: a dual-button gesture is
+  // in progress and the single-button handlers must not see it. Returning false
+  // here lets checkGoProButtons() reach its p_primaryButton->pressedFor(3000)
+  // test, which fires switchToOtherOtaPartition() at the 3 second mark of any
+  // dual hold - rebooting into the other app and making the 3s and 8s tiers
+  // unreachable. Harmless while app1 was empty (switchToApp bails on an invalid
+  // partition), live as soon as both slots are flashed.
+  return true;
 }
 
 

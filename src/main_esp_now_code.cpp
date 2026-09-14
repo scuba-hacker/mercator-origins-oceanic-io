@@ -3,26 +3,45 @@
 #include "esp_err.h"
 #include <esp_wifi.h> // only for esp_wifi_set_channel()
 
+// Set to 1 to trace ESP-NOW startup; leave at 0 for a compile-time no-op.
+// This can also be overridden with -D ENABLE_BOOT_TRACE=1 in build_flags.
+#ifndef ENABLE_BOOT_TRACE
+#define ENABLE_BOOT_TRACE 0
+#endif
+
+#if ENABLE_BOOT_TRACE
+#define BOOT_TRACE(m) do { USB_SERIAL.println("TRACE: " m); USB_SERIAL_FLUSH_IF_CONNECTED(); } while (0)
+#else
+#define BOOT_TRACE(m) do { } while (0)
+#endif
+
 bool configAndStartUpESPNow()
-{  
+{
   // See Tiger configAndStartUpESPNow() for full explanation of why WIFI_AP_STA is needed for ESP NOW
   // It's a subtle ESP32/ESP-NOW implementation detail - the receive path uses the AP radio, but the transmit path
   // requires both interfaces to be properly configured in WIFI_AP_STA mode.
-  
+
+  BOOT_TRACE("configAndStartUpESPNow: entry, before WiFi.mode");
   WiFi.mode(WIFI_AP_STA);
-  
+
+  BOOT_TRACE("after WiFi.mode, before esp_wifi_set_channel");
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
   // configure device AP mode
+  BOOT_TRACE("after esp_wifi_set_channel, before configESPNowDeviceAP");
   configESPNowDeviceAP();
-  
+
+  BOOT_TRACE("after configESPNowDeviceAP");
+
   // This is the mac address of this peer in AP Mode
   USB_SERIAL_PRINT("AP MAC: "); USB_SERIAL_PRINTLN(WiFi.softAPmacAddress());
   USB_SERIAL_PRINT("AP CHANNEL "); USB_SERIAL_PRINTLN(WiFi.channel());
 
   // Init ESPNow with a fallback logic
+  BOOT_TRACE("before InitESPNow");
   bool result = InitESPNow();
-  
+
+  BOOT_TRACE("after InitESPNow");
   if (result)
   {
     // Once ESPNow is successfully Init, we will register for recv CB to
@@ -372,9 +391,21 @@ void OnESPNowDataRecv(const uint8_t *mac_addr, const uint8_t *data, int data_len
 
   ESPNowMessagesReceived++;
 
-  if (msgsESPNowReceivedQueue && ESPNowActive)
+  if (msgsESPNowReceivedQueue && ESPNowActive && data && data_len > 0)
   {
-    xQueueSend(msgsESPNowReceivedQueue, data, (TickType_t)0);  // don't block on enqueue, just drop if queue is full
+    // xQueueSend always copies the queue's item size, so handing it 'data' directly
+    // reads sizeof(rxQueueESPNowItemBuffer) bytes out of a driver buffer that is only
+    // data_len long. Stage the packet first, zero-filling the tail so the consumer's
+    // strcmp/strncpy on short packets stay in bounds too.
+    // Static rather than a local: this keeps 256 bytes off the WiFi task stack, and
+    // ESP-NOW receive callbacks are serialised so there is no re-entrancy to guard.
+    static uint8_t staging[sizeof(rxQueueESPNowItemBuffer)];
+
+    const size_t n = ((size_t)data_len < sizeof(staging)) ? (size_t)data_len : sizeof(staging);
+    memcpy(staging, data, n);
+    memset(staging + n, 0, sizeof(staging) - n);
+
+    xQueueSend(msgsESPNowReceivedQueue, staging, (TickType_t)0);  // don't block on enqueue, just drop if queue is full
   }
 }
 

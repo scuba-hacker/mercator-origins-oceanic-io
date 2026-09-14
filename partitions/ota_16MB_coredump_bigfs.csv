@@ -1,0 +1,22 @@
+# Option B - app slots right-sized, freed space given to the filesystem
+# Name,     Type, SubType,  Offset,     Size
+nvs,        data, nvs,      0x9000,     0x5000
+otadata,    data, ota,      0xE000,     0x2000
+app0,       app,  ota_0,    0x10000,    0x300000
+app1,       app,  ota_1,    0x310000,   0x300000
+coredump,   data, coredump, 0x610000,   0x10000
+spiffs,     data, spiffs,   0x620000,   0x9E0000
+
+
+# nvs 20KB - Non-volatile storage
+# otadata 8KB - OTA partition info
+# app0 3MB - Primary app partition
+# app1 3MB - Secondary app (OTA)
+# coredump 64KB - panic core dumps, read back with espcoredump.py
+# spiffs 9.875MB - LittleFS file system storage (for map PNG files)
+#
+# The app was 1.4MB when this was written, so 3MB leaves better than 2x
+# headroom. App offsets stay 64KB-aligned as the bootloader requires.
+#
+# Changing app offsets invalidates whatever is already flashed, so this needs a
+# full USB flash (bootloader + partitions + app), then upload maps by FTP into maps directory.

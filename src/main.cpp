@@ -1,8 +1,23 @@
 #include <Arduino.h>
 
 /////////////////// DIAG SERIAL SETTINGS /////////////////////
-bool writeLogToSerial=false;
+bool writeLogToSerial=false;    // TEMP: diagnosing boot-loop panic - revert to false when done
 bool testPNG=false;
+
+// TEMP: preview the abnormal-restart startup screen without actually crashing.
+// Fakes the boot state so the screen, serial trace and boot log all render as
+// though the previous run died to a task watchdog. SET BACK TO false BEFORE DIVING
+// or every boot will report a fault that did not happen.
+const bool simulateAbnormalBoot=false;
+
+// TEMP: 20 second button wiring test at the yellow startup screen (Aug 2026,
+// diagnosing the dead top button). Shows the raw GPIO level of the top and side
+// buttons live with press counts, so a broken wire (never registers) can be told
+// apart from a corroded/chattering contact (count climbs during one press).
+// Buttons do nothing else while the test runs, so it is also the safe window to
+// short GPIO 48 to GND with tweezers and watch for TOP: PRESSED.
+// Adds 20 seconds to every boot - SET BACK TO false WHEN DONE.
+const bool doStartupButtonTest=false;
 
 //#define USE_WEBSERIAL
 
@@ -18,7 +33,7 @@ bool testPNG=false;
 // trace of the other OTA app are gone.
 // To install the apps side-by-side, Oceanic must be uploaded by USB, and then t4-i2s by OTA.
 
-bool enableOtaPartitionSwitch = true;  // Long-press top button switches to the other OTA app partition
+bool enableOtaPartitionSwitch = false;   // Long-press top button switches to the other OTA app partition
 
 /////////////////////////////////////////////////////////////
 
@@ -36,11 +51,6 @@ bool enableOtaPartitionSwitch = true;  // Long-press top button switches to the 
 #include <vl53l4cx_class.h>
 #endif
 
-/* 
-
-BUGS:
-1. sleep for charging ends up waking up quickly
-*/
 /*
 Documentation needed:
 
@@ -371,8 +381,183 @@ void setScreenBrightness(uint16_t brightness);
 void startupScreen();
 void recoveryScreen();
 
+const char* resetReasonName(esp_reset_reason_t r)
+{
+  switch (r)
+  {
+    case ESP_RST_POWERON:   return "POWERON (true cold start)";
+    case ESP_RST_EXT:       return "EXT (external pin)";
+    case ESP_RST_SW:        return "SW (esp_restart)";
+    case ESP_RST_PANIC:     return "PANIC (exception/abort)";
+    case ESP_RST_INT_WDT:   return "INT_WDT (interrupt watchdog)";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT (task watchdog)";
+    case ESP_RST_WDT:       return "WDT (other watchdog)";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP (woke from deep sleep)";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+// Short form for the startup screen - the descriptive names above are too wide
+// for the 36px font.
+const char* resetReasonShort(esp_reset_reason_t r)
+{
+  switch (r)
+  {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+// Release an I2C slave left holding SDA low. RTC_SW_CPU_RST restarts the cores but
+// does NOT reset peripherals or external devices, so a transaction interrupted
+// mid-byte stays wedged across the reboot and re-wedges every subsequent boot.
+// Must run before amoled.begin() claims the pins.
+bool recoverI2CBus(int sdaPin, int sclPin)
+{
+  pinMode(sdaPin, INPUT_PULLUP);
+  pinMode(sclPin, INPUT_PULLUP);
+  delayMicroseconds(10);
+
+  if (digitalRead(sdaPin) == HIGH)
+    return false;   // bus idle, nothing to recover
+
+  // Clock up to 9 pulses so the slave can finish the byte it was shifting out.
+  pinMode(sclPin, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9 && digitalRead(sdaPin) == LOW; i++)
+  {
+    digitalWrite(sclPin, LOW);
+    delayMicroseconds(5);
+    digitalWrite(sclPin, HIGH);
+    delayMicroseconds(5);
+  }
+
+  // Manual STOP condition: SDA released high while SCL is high.
+  pinMode(sdaPin, OUTPUT_OPEN_DRAIN);
+  digitalWrite(sdaPin, LOW);
+  delayMicroseconds(5);
+  digitalWrite(sclPin, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(sdaPin, HIGH);
+  delayMicroseconds(5);
+
+  pinMode(sdaPin, INPUT_PULLUP);
+  pinMode(sclPin, INPUT_PULLUP);
+  return true;      // bus was stuck and recovery was attempted
+}
+
+// ---- Boot log on LittleFS -------------------------------------------------
+// Serial diagnostics need a host reading them, which never happens on a dive.
+// This records one line per boot to flash instead, retrieved over FTP later.
+// A core dump only exists if the device actually panicked; this also catches
+// the wedged-but-alive cases that leave nothing behind.
+
+static const char* BOOT_LOG_PATH = "/bootlog.txt";
+static const size_t BOOT_LOG_MAX_BYTES = 64 * 1024;
+
+// RTC slow memory is not cleared by a CPU-only reset (RTC_SW_CPU_RST) or by
+// deep sleep, so the last uptime seen before a panic survives into the next
+// boot and tells us how long the previous run lasted. Updated from loop() -
+// a RAM write, so no flash wear. Contents are garbage after a true cold start,
+// which is why they are only trusted when the reset reason says otherwise.
+RTC_NOINIT_ATTR uint32_t rtcLastUptimeMs;
+RTC_NOINIT_ATTR uint32_t rtcBootCount;
+
+esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
+bool bootI2CWasStuck = false;
+uint32_t bootCount = 0;
+uint32_t bootPrevUptimeMs = 0;
+bool bootPrevUptimeValid = false;
+
+// Read the RTC-backed counters into plain globals. Called before LittleFS is
+// mounted so the startup screen can report the previous run even when the
+// filesystem is unavailable.
+void captureBootState()
+{
+  const bool coldStart = (bootResetReason == ESP_RST_POWERON ||
+                          bootResetReason == ESP_RST_UNKNOWN);
+  if (coldStart)
+  {
+    rtcBootCount = 0;
+    rtcLastUptimeMs = 0;
+  }
+  rtcBootCount++;
+
+  bootCount = rtcBootCount;
+  bootPrevUptimeValid = !coldStart;
+  bootPrevUptimeMs = coldStart ? 0 : rtcLastUptimeMs;
+
+  rtcLastUptimeMs = 0;
+}
+
+// Restarts the diver should be told about. A cold start, a deep sleep wake and
+// a deliberate esp_restart() are all expected; anything else is a fault.
+bool bootWasAbnormal()
+{
+  switch (bootResetReason)
+  {
+    case ESP_RST_POWERON:
+    case ESP_RST_DEEPSLEEP:
+    case ESP_RST_SW:
+      return false;
+    default:
+      return true;
+  }
+}
+
+void appendBootLog()
+{
+  // Bound the file. A dive season of boots should never get near this.
+  File check = LittleFS.open(BOOT_LOG_PATH, FILE_READ);
+  if (check)
+  {
+    const size_t sz = check.size();
+    check.close();
+    if (sz > BOOT_LOG_MAX_BYTES)
+      LittleFS.remove(BOOT_LOG_PATH);
+  }
+
+  File f = LittleFS.open(BOOT_LOG_PATH, FILE_APPEND);
+  if (!f)
+  {
+    USB_SERIAL_PRINTLN("bootlog: open for append failed");
+    return;
+  }
+
+  char prevUptime[16];
+  if (bootPrevUptimeValid)
+    snprintf(prevUptime, sizeof(prevUptime), "%u", (unsigned)bootPrevUptimeMs);
+  else
+    snprintf(prevUptime, sizeof(prevUptime), "n/a");
+
+  multi_heap_info_t info;
+  heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+  f.printf("boot=%u reason=%d(%s) i2c=%s prev_uptime_ms=%s heap_free=%u\n",
+           (unsigned)bootCount,
+           (int)bootResetReason, resetReasonName(bootResetReason),
+           bootI2CWasStuck ? "STUCK" : "idle",
+           prevUptime,
+           (unsigned)info.total_free_bytes);
+  f.close();
+
+  USB_SERIAL_PRINTF("bootlog: boot=%u reason=%s i2c=%s prev_uptime_ms=%s\n",
+                    (unsigned)bootCount, resetReasonName(bootResetReason),
+                    bootI2CWasStuck ? "STUCK" : "idle", prevUptime);
+}
+
 void dumpHeapUsage(const char* msg)
-{  
+{
   multi_heap_info_t info;
   heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); // internal RAM, memory capable to store data or to create new task
   USB_SERIAL_PRINTF("\n%s : free heap bytes: %i  largest free heap block: %i min free ever: %i\n",  msg, info.total_free_bytes, info.largest_free_block, info.minimum_free_bytes);
@@ -416,10 +601,37 @@ void setup()
     delay(50);
   #endif
   
+  // Captured before LittleFS is up, then written to the boot log once it mounts.
+  bootResetReason = esp_reset_reason();
+  USB_SERIAL.printf("\nTRACE: reset reason = %d %s\n",
+                    (int)bootResetReason, resetReasonName(bootResetReason));
+  USB_SERIAL_FLUSH_IF_CONNECTED();
+
+  // Pins must match what amoled.begin() uses (sda=6, scl=7) - see initI2C().
+  bootI2CWasStuck = recoverI2CBus(6, 7);
+  USB_SERIAL.printf("TRACE: I2C bus at boot = %s\n",
+                    bootI2CWasStuck ? "STUCK - recovery attempted" : "idle");
+  USB_SERIAL_FLUSH_IF_CONNECTED();
+
+  captureBootState();
+
+  if (simulateAbnormalBoot)
+  {
+    // Overridden after capture, so the whole path - screen, serial and boot log
+    // - is exercised end to end rather than just the rendering.
+    bootResetReason    = ESP_RST_TASK_WDT;
+    bootI2CWasStuck    = true;
+    bootPrevUptimeMs   = 4820;
+    bootPrevUptimeValid = true;
+    USB_SERIAL.println("TRACE: *** simulateAbnormalBoot is ON - boot state below is FAKE ***");
+    USB_SERIAL_FLUSH_IF_CONNECTED();
+  }
+
   dumpHeapUsage("Setup(): at startup ");
 
   if (LittleFS.begin(true)) {
     USB_SERIAL.println("Setup(): LittleFS mounted OK");
+    appendBootLog();
   } else {
     USB_SERIAL.println("Setup(): LittleFS mount FAILED - PNG maps will not display");
   }
@@ -461,9 +673,23 @@ void setup()
 
   clearButtons();
   
+  USB_SERIAL.println("TRACE: before recoveryScreen"); USB_SERIAL_FLUSH_IF_CONNECTED();
   recoveryScreen();
 
+  USB_SERIAL.println("TRACE: after recoveryScreen, before xQueueCreate"); USB_SERIAL_FLUSH_IF_CONNECTED();
   msgsESPNowReceivedQueue = xQueueCreate(queueESPNowLength,sizeof(rxQueueESPNowItemBuffer));
+
+  {
+    // Internal-RAM headroom matters here: WiFi/softAP bring-up next needs a large
+    // internal allocation, and PSRAM cannot satisfy it.
+    multi_heap_info_t info;
+    heap_caps_get_info(&info, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    USB_SERIAL.printf("TRACE: after xQueueCreate, queue=%p otaActive=%i enableESPNow=%i "
+                      "internal free=%u largest block=%u\n",
+                      msgsESPNowReceivedQueue, otaActive, enableESPNow,
+                      (unsigned)info.total_free_bytes, (unsigned)info.largest_free_block);
+    USB_SERIAL_FLUSH_IF_CONNECTED();
+  }
 
   if (enableOTAServerAtStartup)
   {
@@ -501,7 +727,11 @@ void setup()
 }
 
 void loop()
-{ 
+{
+  // RAM-only write to RTC memory, so free. Survives a panic/CPU reset, letting
+  // the next boot log record how long this run lasted before it died.
+  rtcLastUptimeMs = millis();
+
   #ifdef COMPILE_TOF
   if (enableToFSensor && millis() > nextToFSensorTime)
   {

@@ -31,6 +31,17 @@ extern bool writeLogToSerial;
 // Non-conditional USB_SERIAL for direct access (like WebSerial setup)
 #define USB_SERIAL USB_SERIAL_BASE
 
+// HWCDC::flush() spins in an untimed while() until the TX ring buffer drains,
+// and that only happens while a USB host is reading the FIFO. Unplugged - ie on
+// a dive - it never completes and hangs the caller. write()/printf() are safe
+// unplugged (the core deliberately keeps their timeout at zero), so only the
+// flush needs guarding. operator bool() is true once a host has drained the FIFO.
+#ifdef USE_WEBSERIAL
+  #define USB_SERIAL_FLUSH_IF_CONNECTED() do { } while(0)
+#else
+  #define USB_SERIAL_FLUSH_IF_CONNECTED() do { if (USB_SERIAL_BASE) USB_SERIAL_BASE.flush(); } while(0)
+#endif
+
 // ============================================================================
 // BUFFER_LOG - Static buffer logging system
 // ============================================================================

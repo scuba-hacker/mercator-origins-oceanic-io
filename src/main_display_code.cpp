@@ -15,17 +15,145 @@ void setScreenBrightness(uint16_t brightness)
   }
 }
 
-void startupScreen()
+// 20 second raw-GPIO view of the two housing buttons, gated by doStartupButtonTest.
+// Reads the pins directly - no Button objects, no debounce, no handlers - so what
+// is shown is the electrical truth at the GPIO. Runs before p_primaryButton/
+// p_secondButton are even assigned, which is fine because it never touches them.
+void startupButtonTestScreen()
 {
-  if (compositeSprite)
+  // Self-contained pin config so the result cannot depend on construction order.
+  // Switches close to GND, so LOW = pressed.
+  pinMode(BUTTON_TOP_GPIO, INPUT_PULLUP);
+  pinMode(BUTTON_SIDE_GPIO, INPUT_PULLUP);
+  delay(10);
+
+  bool topPressed  = (digitalRead(BUTTON_TOP_GPIO) == LOW);
+  bool sidePressed = (digitalRead(BUTTON_SIDE_GPIO) == LOW);
+  uint32_t topPressCount = 0, sidePressCount = 0;
+
+  const uint32_t end = millis() + 20000;
+  int lastSecsLeft = -1;
+  bool redraw = true;
+
+  USB_SERIAL.println("BTN TEST: start (20s)"); USB_SERIAL_FLUSH_IF_CONNECTED();
+
+  while (millis() < end)
+  {
+    const uint32_t now = millis();
+
+    const bool topNow  = (digitalRead(BUTTON_TOP_GPIO) == LOW);
+    const bool sideNow = (digitalRead(BUTTON_SIDE_GPIO) == LOW);
+
+    if (topNow != topPressed)
+    {
+      if (topNow)
+        topPressCount++;
+      topPressed = topNow;
+      USB_SERIAL.printf("BTN TEST t=%lu TOP %s presses=%lu\n", (unsigned long)now,
+                        topNow ? "DOWN" : "up", (unsigned long)topPressCount);
+      USB_SERIAL_FLUSH_IF_CONNECTED();
+      redraw = true;
+    }
+
+    if (sideNow != sidePressed)
+    {
+      if (sideNow)
+        sidePressCount++;
+      sidePressed = sideNow;
+      USB_SERIAL.printf("BTN TEST t=%lu SIDE %s presses=%lu\n", (unsigned long)now,
+                        sideNow ? "DOWN" : "up", (unsigned long)sidePressCount);
+      USB_SERIAL_FLUSH_IF_CONNECTED();
+      redraw = true;
+    }
+
+    const int secsLeft = (int)((end - now + 999) / 1000);
+    if (secsLeft != lastSecsLeft)
+    {
+      lastSecsLeft = secsLeft;
+      redraw = true;
+    }
+
+    if (redraw)
+    {
+      redraw = false;
+      compositeSprite->fillSprite(TFT_YELLOW);
+      compositeSprite->setTextColor(TFT_BLUE);
+      resetCompositeSpriteCursor();
+      compositeSprite->printf("BUTTON TEST %d\n\n", lastSecsLeft);
+
+      compositeSprite->setTextColor(topPressed ? TFT_RED : TFT_BLUE);
+      compositeSprite->printf("TOP  %s\n", topPressed ? "PRESSED" : "----");
+      compositeSprite->setTextColor(sidePressed ? TFT_RED : TFT_BLUE);
+      compositeSprite->printf("SIDE %s\n", sidePressed ? "PRESSED" : "----");
+
+      compositeSprite->setTextColor(TFT_RED);
+      compositeSprite->printf("%s\n", (topPressed && sidePressed) ? "BOTH PRESSED" : "");
+
+      compositeSprite->setTextColor(TFT_BLUE);
+      compositeSprite->printf("\nTOP  count %lu\nSIDE count %lu\n",
+                              (unsigned long)topPressCount,
+                              (unsigned long)sidePressCount);
+      mapScreen->copyCompositeSpriteToDisplay();
+    }
+
+    delay(5);   // ~200Hz sampling - fast enough to expose contact chatter
+  }
+
+  USB_SERIAL.printf("BTN TEST: end. TOP presses=%lu SIDE presses=%lu\n",
+                    (unsigned long)topPressCount, (unsigned long)sidePressCount);
+  USB_SERIAL_FLUSH_IF_CONNECTED();
+
+  // A button still held here would be seen as a fresh press by the handlers that
+  // run next - at the green screen a short side press deep sleeps the unit. Hold
+  // the exit until everything is released.
+  if (digitalRead(BUTTON_TOP_GPIO) == LOW || digitalRead(BUTTON_SIDE_GPIO) == LOW)
   {
     compositeSprite->fillSprite(TFT_YELLOW);
     compositeSprite->setTextColor(TFT_BLUE);
     resetCompositeSpriteCursor();
-    compositeSprite->printf("Initialising Sensors...");
+    compositeSprite->println("Test over\nRELEASE BUTTONS");
     mapScreen->copyCompositeSpriteToDisplay();
-    delay(1000);
+
+    while (digitalRead(BUTTON_TOP_GPIO) == LOW || digitalRead(BUTTON_SIDE_GPIO) == LOW)
+      delay(20);
+
+    delay(50);  // let the contacts settle before normal button handling resumes
   }
+}
+
+void startupScreen()
+{
+  if (!compositeSprite)
+    return;
+
+  // On a dive there is no serial cable and no way to read the boot log, so the
+  // startup screen is the only place the diver can see that the last run ended
+  // badly. A normal boot keeps the familiar brief yellow screen; an unexpected
+  // reset turns it red and holds it long enough to read through a mask.
+  const bool abnormal = bootWasAbnormal();
+
+  // Black on orange rather than white - far more readable through a mask.
+  compositeSprite->fillSprite(abnormal ? TFT_ORANGE : TFT_YELLOW);
+  compositeSprite->setTextColor(abnormal ? TFT_BLACK : TFT_BLUE);
+  resetCompositeSpriteCursor();
+
+  compositeSprite->printf(abnormal ? "UNEXPECTED RESTART\n" : "Initialising Sensors...\n");
+  compositeSprite->printf("boot %u: %s\n", (unsigned)bootCount, resetReasonShort(bootResetReason));
+
+  if (bootPrevUptimeValid)
+    compositeSprite->printf("ran %.1fs before\n", bootPrevUptimeMs / 1000.0);
+
+  if (bootI2CWasStuck)
+    compositeSprite->printf("I2C STUCK - recovered\n");
+
+  if (simulateAbnormalBoot)
+    compositeSprite->printf("** SIMULATED **\n");
+
+  mapScreen->copyCompositeSpriteToDisplay();
+  delay(abnormal ? 4000 : 1000);
+
+  if (doStartupButtonTest)
+    startupButtonTestScreen();
 }
 
 void writePowerStatsToCompositeSprite()
