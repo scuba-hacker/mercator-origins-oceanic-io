@@ -1,8 +1,13 @@
 #include <Arduino.h>
 
 /////////////////// DIAG SERIAL SETTINGS /////////////////////
-bool writeLogToSerial=false;    // TEMP: diagnosing boot-loop panic - revert to false when done
+bool writeLogToSerial=true;    // TEMP: diagnosing boot-loop panic - revert to false when done
 bool testPNG=false;
+const bool testColourSensor=false; // RGBC capture, USB stream and test swatch/raw UI
+const bool testGestureSensor=true; // APDS9960 four-direction gesture test UI/serial
+// true: 100mA gesture LED, more range. false: 50mA, better left/right/up/down
+const bool gestureLongRange=true;
+const bool sensorDisplayTestActive = testColourSensor || testGestureSensor;
 
 // TEMP: preview the abnormal-restart startup screen without actually crashing.
 // Fakes the boot state so the screen, serial trace and boot log all render as
@@ -47,6 +52,9 @@ bool enableOtaPartitionSwitch = false;   // Long-press top button switches to th
 #include <TFT_eSPI.h>
 
 #include <Adafruit_AHTX0.h>
+#include <Adafruit_APDS9960.h>      // colour sensor
+#include "apds9960_calibration.h"
+
 #ifdef COMPILE_TOF
 #include <vl53l4cx_class.h>
 #endif
@@ -199,6 +207,7 @@ void _ftpConnectCallback(FtpOperation ftpOperation, uint32_t freeSpace, uint32_t
 void _ftpTransferCallback(FtpTransferOperation ftpOperation, const char* name, uint32_t transferredSize);
 
 Adafruit_AHTX0 ahtSensor;
+Adafruit_APDS9960 Adafruit_ColourSensor;
 
 const String ssid_not_connected = "-";
 String ssid_connected;
@@ -292,6 +301,8 @@ float course=0.0;
 float targetHeadingFromMako=0.0;
 float targetDistanceFromMako=0.0;
 
+uint16_t red_light=0,green_light=0,blue_light=0,clear_light=0, currentLightLevel=0;
+
 bool locationHasFix = false;
 int fixMessagesReceived = 0, noFixMessagesReceived = 0;
 
@@ -338,6 +349,9 @@ void placePinTest();
 
 void initI2C();
 void initHumiditySensor();
+void initColourSensor();
+void readGestureSensor(uint32_t now);
+bool writeAPDS9960Register(uint8_t address, uint8_t value);
 
 uint32_t nextBattUpdateTime = 0;
 uint32_t battUpdateCadence = 1000;
@@ -346,7 +360,10 @@ uint32_t nextReadHumiditySensorTime = 0;
 const uint32_t timeBetweenHumidityReads = 5000;
 uint32_t nextToFSensorTime = 0;
 const uint32_t timeBetweenToFReads = 100;
-
+const uint32_t readLightTimeWait = 100;
+uint32_t nextLightReadTime = 0;
+uint32_t nextGesturePollTime = 0;
+const uint32_t timeBetweenGesturePolls = 20;
 
 void resetCurrentTarget();
 
@@ -575,6 +592,7 @@ void resetCompositeSpriteCursor()
 }
 
 bool ahtStatus=false;   // Adafruit AHT20
+bool colourStatus=false; // Adafruit APDS9960
 bool tofStatus=false;   // Adafruit VL53L4CX  https://github.com/stm32duino/VL53L4CX
 
 void onOTAUpdateStart(AsyncElegantOtaClass* elegantOTA)
@@ -584,6 +602,7 @@ void onOTAUpdateStart(AsyncElegantOtaClass* elegantOTA)
 
   // disable all sensor readings too
   ahtStatus = false;
+  colourStatus = false;
   tofStatus = false;
 
   //ws.closeAll();          // close all websocket connections for test page
@@ -639,6 +658,7 @@ void setup()
   amoled.begin();
   setScreenBrightness(dayBrightness);
   mapScreen = std::make_unique<MapScreen_T4>(tft,amoled);
+  mapScreen->setColourSensorTestEnabled(testColourSensor);
 
   USB_SERIAL_PRINTLN("created MapScreen_T4");
     
@@ -659,6 +679,7 @@ void setup()
 
   initI2C();
   initHumiditySensor();
+  initColourSensor();
 
 #ifdef COMPILE_TOF
   if (enableToFSensor)

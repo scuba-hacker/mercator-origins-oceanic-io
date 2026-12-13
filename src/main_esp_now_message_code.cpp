@@ -89,7 +89,8 @@ void processReceivedESPNowMessages()
     //      latitude = 51.065836224;
       //    longitude = 1.271165315;
 
-          mapScreen->setLocationLatLong(latitude, longitude);
+          if (!sensorDisplayTestActive)
+            mapScreen->setLocationLatLong(latitude, longitude);
           mapScreen->setDepth(depth);
           mapScreen->setCourse(course);
           mapScreen->setHeading(heading);
@@ -110,7 +111,8 @@ void processReceivedESPNowMessages()
             heading = static_cast<int>((old_heading + 5)) % 360;
           }
 
-          mapScreen->drawDiverOnBestFeaturesMapAtCurrentZoom(latitude, longitude, heading);
+          if (!sensorDisplayTestActive)
+            mapScreen->drawDiverOnBestFeaturesMapAtCurrentZoom(latitude, longitude, heading);
         }
 
         case 'c':   // current target
@@ -171,7 +173,8 @@ void processReceivedESPNowMessages()
     if (!isPairedWithMako && millis() > nextBattUpdateTime)
     {
       nextBattUpdateTime += battUpdateCadence;
-      waitingForMakoESPNowScreen();
+      if (!sensorDisplayTestActive)
+        waitingForMakoESPNowScreen();
     }
   }
 }
